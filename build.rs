@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rerun-if-changed=protos/rendezvous.proto");
+    println!("cargo:rerun-if-changed=protos/message.proto");
     let out_dir = format!("{}/protos", std::env::var("OUT_DIR").unwrap());
 
     std::fs::create_dir_all(&out_dir).unwrap();

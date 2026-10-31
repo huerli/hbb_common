@@ -23,12 +23,23 @@ message PunchHoleRequest {
   ConnType conn_type = 4;
   string token = 5;
   string version = 6;
+  int32 udp_port = 7;
+  bool force_relay = 8;
+  int32 upnp_port = 9;
+  bytes socket_addr_v6 = 10;
+  string switch_code = 11;
+  string webrtc_sdp_offer = 12;
 }
 
 message PunchHole { 
   bytes socket_addr = 1;
   string relay_server = 2;
   NatType nat_type = 3;
+  int32 udp_port = 4;
+  bool force_relay = 5;
+  int32 upnp_port = 6;
+  bytes socket_addr_v6 = 7;
+  string webrtc_sdp_offer = 10;
 }
 
 message TestNatRequest {
@@ -53,6 +64,9 @@ message PunchHoleSent {
   string relay_server = 3;
   NatType nat_type = 4;
   string version = 5;
+  int32 upnp_port = 6;
+  bytes socket_addr_v6 = 7;
+  string webrtc_sdp_answer = 8;
 }
 
 message RegisterPk {
@@ -93,6 +107,10 @@ message PunchHoleResponse {
   }
   string other_failure = 7;
   int32 feedback = 8;
+  bool is_udp = 9;
+  int32 upnp_port = 10;
+  bytes socket_addr_v6 = 11;
+  string webrtc_sdp_answer = 12;
 }
 
 message ConfigUpdate {
@@ -164,10 +182,19 @@ message OnlineResponse {
 
 message KeyExchange {
   repeated bytes keys = 1; 
+  uint32 version = 2;
+  bytes signed_params = 3;
 }
 
 message HealthCheck {
   string token = 1;
+}
+
+message IceCandidate {
+  string id = 1;
+  bytes socket_addr = 2;
+  string session_key = 3;
+  string candidate = 4;
 }
 
 message RendezvousMessage {
@@ -193,5 +220,6 @@ message RendezvousMessage {
     OnlineResponse online_response = 24;
     KeyExchange key_exchange = 25;
     HealthCheck hc = 26;
+    IceCandidate ice_candidate = 29;
   }
 }
