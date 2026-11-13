@@ -551,19 +551,61 @@ impl WebRTCStream {
                 },
             );
         }
+        Self::expand_stun_server_urls(ice_servers, Self::stun_socket_target())
+    }
+
+    fn stun_socket_target() -> usize {
+        match std::env::var("RUSTDESK_WEBRTC_STUN_SOCKETS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(0) => 0,
+            Some(n) => n.clamp(4, 128),
+            None => 64,
+        }
+    }
+
+    /// UU-style traversal is built from many independently mapped public ports, not one STUN
+    /// result. webrtc-ice creates one UDP socket per configured STUN URL, so retain the useful
+    /// server diversity while cycling those URLs up to a bounded socket budget. TURN entries keep
+    /// their credentials and are not duplicated.
+    fn expand_stun_server_urls(
+        mut ice_servers: Vec<RTCIceServer>,
+        target: usize,
+    ) -> Vec<RTCIceServer> {
+        let stun_urls: Vec<String> = ice_servers
+            .iter()
+            .flat_map(|server| server.urls.iter())
+            .filter(|url| url.starts_with("stun:") || url.starts_with("stuns:"))
+            .cloned()
+            .collect();
+        if target == 0 || stun_urls.is_empty() {
+            return ice_servers;
+        }
+        for server in &mut ice_servers {
+            server
+                .urls
+                .retain(|url| !url.starts_with("stun:") && !url.starts_with("stuns:"));
+        }
+        ice_servers.retain(|server| !server.urls.is_empty());
+        ice_servers.insert(
+            0,
+            RTCIceServer {
+                urls: (0..target)
+                    .map(|index| stun_urls[index % stun_urls.len()].clone())
+                    .collect(),
+                ..Default::default()
+            },
+        );
         ice_servers
     }
 
-    /// How many binding requests the answerer's ICE agent sends on a pair without a response
-    /// before giving up on it: 74 at the 200ms check interval is ~14.8s, just inside the 15s
-    /// persistence libwebrtc gives a pair (`CONNECTION_WRITE_TIMEOUT`), so both ends of a
-    /// browser session keep checking for about the same time. The ICE crate's default of 7
-    /// (~1.4s) is a server-side choice that assumes the other side keeps knocking; behind an
-    /// address-restricted NAT those requests are also what keep this side's mapping open to
-    /// the remote's checks, so stopping early closes the door on a pair that would have
-    /// connected once the path cleared, however long the remote keeps trying. Bounded by
-    /// `CONNECT_TIMEOUT` (18s).
-    const ICE_MAX_BINDING_REQUESTS: u16 = 74;
+    /// Keep checking a candidate pair for roughly the relay-preference window: 138 checks at the
+    /// default 200ms interval is ~27.6s. The ICE crate default is 7 (~1.4s), which assumes the
+    /// peer is already knocking and gives a carrier-grade NAT almost no time to expose a usable
+    /// mapping. Both the offerer and answerer use this value: the controller's checks are also
+    /// what teach a stock peer its peer-reflexive path.
+    const ICE_MAX_BINDING_REQUESTS: u16 = 138;
 
     /// Built and driven on `WEBRTC_RT`: every socket and background task the pc creates must
     /// belong to a runtime that outlives the session (see `WEBRTC_RT`). A caller that abandons
@@ -633,12 +675,7 @@ impl WebRTCStream {
         let mut s = SettingEngine::default();
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-        // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
-        // desktop controller keeps the crate default so it stays an unchanged comparison
-        // point while the persistence experiment runs on the controlled side.
-        if !remote_endpoint.is_empty() {
-            s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
-        }
+        s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
         // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
         // gathering one never yields a candidate - only a failed bind and a warning per address.
         // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
@@ -677,11 +714,39 @@ impl WebRTCStream {
         // there rather than with the session; the terminal-state handler below drops this closure
         // for a pc that dies before it gets that far.
         let mut local_ice_tx = Some(ice_tx);
+        let local_ice_count = Arc::new(AtomicUsize::new(0));
+        let local_ice_count_for_handler = local_ice_count.clone();
+        let local_host_count = Arc::new(AtomicUsize::new(0));
+        let local_host_count_for_handler = local_host_count.clone();
+        let local_srflx_count = Arc::new(AtomicUsize::new(0));
+        let local_srflx_count_for_handler = local_srflx_count.clone();
+        let local_relay_count = Arc::new(AtomicUsize::new(0));
+        let local_relay_count_for_handler = local_relay_count.clone();
         pc.on_ice_candidate(Box::new(move |candidate| {
             let Some(candidate) = candidate else {
+                log::debug!(
+                    "WebRTC ICE gathering complete with {} candidates ({} host, {} srflx, {} relay)",
+                    local_ice_count_for_handler.load(Ordering::Relaxed),
+                    local_host_count_for_handler.load(Ordering::Relaxed),
+                    local_srflx_count_for_handler.load(Ordering::Relaxed),
+                    local_relay_count_for_handler.load(Ordering::Relaxed),
+                );
                 local_ice_tx = None;
                 return Box::pin(async {});
             };
+            local_ice_count_for_handler.fetch_add(1, Ordering::Relaxed);
+            match candidate.typ {
+                RTCIceCandidateType::Host => {
+                    local_host_count_for_handler.fetch_add(1, Ordering::Relaxed);
+                }
+                RTCIceCandidateType::Srflx => {
+                    local_srflx_count_for_handler.fetch_add(1, Ordering::Relaxed);
+                }
+                RTCIceCandidateType::Relay => {
+                    local_relay_count_for_handler.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
             let Some(local_ice_tx) = local_ice_tx.clone() else {
                 return Box::pin(async {});
             };
@@ -1666,6 +1731,48 @@ mod tests {
         let turn_only = WebRTCStream::parse_ice_servers("turn://u:p@example.com:3478");
         assert_eq!(turn_only[0].urls[0], DEFAULT_ICE_SERVERS[0].to_string());
         assert_eq!(turn_only[1].urls[0], "turn:example.com:3478");
+    }
+
+    #[test]
+    fn test_webrtc_expands_stun_socket_candidates() {
+        use webrtc::ice_transport::ice_server::RTCIceServer;
+
+        let expanded = WebRTCStream::expand_stun_server_urls(
+            vec![
+                RTCIceServer {
+                    urls: vec!["stun:a.example:3478".to_owned()],
+                    ..Default::default()
+                },
+                RTCIceServer {
+                    urls: vec!["turn:b.example:3478".to_owned()],
+                    username: "u".to_owned(),
+                    credential: "p".to_owned(),
+                },
+            ],
+            8,
+        );
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].urls.len(), 8);
+        assert!(expanded[0]
+            .urls
+            .iter()
+            .all(|url| url == "stun:a.example:3478"));
+        assert_eq!(expanded[1].urls, vec!["turn:b.example:3478"]);
+        assert_eq!(expanded[1].username, "u");
+        assert_eq!(expanded[1].credential, "p");
+
+        assert_eq!(
+            WebRTCStream::expand_stun_server_urls(
+                vec![RTCIceServer {
+                    urls: vec!["stun:a.example:3478".to_owned()],
+                    ..Default::default()
+                }],
+                0,
+            )[0]
+                .urls
+                .len(),
+            1
+        );
     }
 
     #[test]
