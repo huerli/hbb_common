@@ -1140,17 +1140,22 @@ impl WebRTCStream {
         }
         let dtls = self.pc.sctp().transport();
         let pair = dtls.ice_transport().get_selected_candidate_pair().await?;
+        let pair = pair.to_string();
 
         // Not the stats report's `nominated` flag: webrtc-ice never clears it per checklist entry,
         // so after a pair switch several entries carry it and map order decides the answer.
         // 0.13 keeps the candidates private, so read the types out of `Display` by position.
         let relay = RTCIceCandidateType::Relay.to_string();
-        Some(
-            pair.to_string()
-                .split(" <-> ")
-                .filter_map(|side| side.split_whitespace().nth(2))
-                .any(|typ| typ == relay),
-        )
+        let relayed = pair
+            .split(" <-> ")
+            .filter_map(|side| side.split_whitespace().nth(2))
+            .any(|typ| typ == relay);
+        log::debug!(
+            "WebRTC selected candidate pair: {} (relayed={})",
+            pair,
+            relayed
+        );
+        Some(relayed)
     }
 
     /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
