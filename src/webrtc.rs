@@ -1208,6 +1208,29 @@ impl WebRTCStream {
         self.pc.close().await.ok();
     }
 
+    /// Drop every cached peer connection after the host changes networks. ICE candidates and
+    /// TURN permissions are tied to the old interface and NAT mapping; reusing those sessions
+    /// makes a new network look like a dead direct path. Active callers receive a normal stream
+    /// close and may reconnect with freshly gathered candidates.
+    pub async fn clear_cached_sessions_after_network_change() {
+        let sessions = {
+            let mut sessions_lock = SESSIONS.lock().await;
+            std::mem::take(&mut *sessions_lock)
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        log::info!(
+            "Clearing {} cached WebRTC sessions after network change",
+            sessions.len()
+        );
+        for session in sessions {
+            session.close_detached();
+        }
+    }
+
     /// Tear the pc down as an independent task on `WEBRTC_RT` — the runtime that owns the
     /// pc's sockets and pump tasks, so the close can actually reach the wire no matter which
     /// caller runtimes have died — keeping `keep` alive until the teardown finishes. Callable
