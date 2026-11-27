@@ -203,6 +203,7 @@ message FetchLocalAddr {
   bytes socket_addr_v6 = 3;
   ControlPermissions control_permissions = 4;
   ControlledContext controlled_context = 5;
+  string webrtc_sdp_offer = 6;
 }
 
 message LocalAddr {
@@ -212,6 +213,7 @@ message LocalAddr {
   string id = 4;
   string version = 5;
   bytes socket_addr_v6 = 6;
+  string webrtc_sdp_answer = 7;
 }
 
 message PeerDiscovery {
