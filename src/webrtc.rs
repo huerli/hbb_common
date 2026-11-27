@@ -103,6 +103,15 @@ pub struct WebRTCStream {
     // Shared by every clone, the `SESSIONS` entry included, because the receive path runs off a
     // clone and the bound is about the pc, not about one handle.
     max_recv_message: Arc<AtomicUsize>,
+    // Bounds remote srflx and private-host candidates accepted into the ICE agent so a peer
+    // advertising dozens of ports or virtual adapters cannot starve TURN relay-relay checks.
+    remote_ice_budget: Arc<RemoteIceBudget>,
+}
+
+#[derive(Default)]
+struct RemoteIceBudget {
+    srflx: AtomicUsize,
+    private_host: AtomicUsize,
 }
 
 /// Whether a pc `new_inner` built is still wanted, shared by every `NewStreamHandoff` handed out
@@ -254,6 +263,7 @@ impl Clone for WebRTCStream {
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
             max_recv_message: self.max_recv_message.clone(),
+            remote_ice_budget: self.remote_ice_budget.clone(),
         }
     }
 }
@@ -554,14 +564,116 @@ impl WebRTCStream {
         Self::expand_stun_server_urls(ice_servers, Self::stun_socket_target())
     }
 
+    const DEFAULT_STUN_SOCKETS: usize = 8;
+    const DEFAULT_MAX_REMOTE_SRFLX: usize = 8;
+    const DEFAULT_MAX_REMOTE_PRIVATE_HOSTS: usize = 6;
+
     fn stun_socket_target() -> usize {
         match std::env::var("RUSTDESK_WEBRTC_STUN_SOCKETS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
         {
             Some(0) => 0,
-            Some(n) => n.clamp(4, 128),
-            None => 64,
+            Some(n) => n.clamp(1, 128),
+            None => Self::DEFAULT_STUN_SOCKETS,
+        }
+    }
+
+    fn max_remote_srflx_candidates() -> usize {
+        std::env::var("RUSTDESK_WEBRTC_MAX_REMOTE_SRFLX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(Self::DEFAULT_MAX_REMOTE_SRFLX)
+    }
+
+    fn max_remote_private_host_candidates() -> usize {
+        std::env::var("RUSTDESK_WEBRTC_MAX_REMOTE_PRIVATE_HOSTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(Self::DEFAULT_MAX_REMOTE_PRIVATE_HOSTS)
+    }
+
+    fn is_usable_ice_ip(ip: IpAddr) -> bool {
+        match ip {
+            // fe80::/10 requires a scope id that `IpAddr` cannot carry.
+            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
+            IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                // Drop 0.0.0.0/8 (unspecified), 169.254.0.0/16 (APIPA link-local), and
+                // 198.18.0.0/15 (RFC 2544 benchmarking, widely used by Fake-IP TUN proxies).
+                a != 0
+                    && !(a == 169 && b == 254)
+                    && !(a == 198 && (b & 0xfe) == 18)
+            }
+        }
+    }
+
+    fn is_private_or_ula_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+
+    fn parse_ice_candidate_addr_and_type(candidate: &str) -> Option<(Option<IpAddr>, &str)> {
+        let mut tokens = candidate.split_whitespace();
+        let first = tokens.next()?;
+        if !first.starts_with("candidate:") && !first.starts_with("a=candidate:") {
+            return None;
+        }
+        // RFC 5245: foundation component transport priority connection-address port typ cand-type
+        let addr_str = tokens.nth(3)?;
+        let _port = tokens.next()?;
+        let mut cand_type = None;
+        while let Some(tok) = tokens.next() {
+            if tok == "typ" {
+                cand_type = tokens.next();
+                break;
+            }
+        }
+        Some((addr_str.parse::<IpAddr>().ok(), cand_type?))
+    }
+
+    fn claim_candidate_slot(counter: &AtomicUsize, limit: usize) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        loop {
+            let cur = counter.load(Ordering::Relaxed);
+            if cur >= limit {
+                return false;
+            }
+            if counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn should_accept_remote_candidate(
+        budget: &RemoteIceBudget,
+        candidate_str: &str,
+        max_srflx: usize,
+        max_private_host: usize,
+    ) -> bool {
+        let Some((ip_opt, cand_type)) = Self::parse_ice_candidate_addr_and_type(candidate_str)
+        else {
+            return true;
+        };
+        if let Some(ip) = ip_opt {
+            if !Self::is_usable_ice_ip(ip) {
+                return false;
+            }
+        }
+        match cand_type {
+            "relay" => true,
+            "srflx" => Self::claim_candidate_slot(&budget.srflx, max_srflx),
+            "host" if ip_opt.is_some_and(Self::is_private_or_ula_ip) => {
+                Self::claim_candidate_slot(&budget.private_host, max_private_host)
+            }
+            _ => true,
         }
     }
 
@@ -676,13 +788,7 @@ impl WebRTCStream {
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
-        // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
-        // gathering one never yields a candidate - only a failed bind and a warning per address.
-        // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
-        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-            IpAddr::V4(_) => true,
-        }));
+        s.set_ip_filter(Box::new(Self::is_usable_ice_ip));
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
         // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
@@ -971,6 +1077,7 @@ impl WebRTCStream {
             rx_probe: RxProbe::new(),
             disconnected,
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
+            remote_ice_budget: Arc::new(RemoteIceBudget::default()),
         };
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
         // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
@@ -1183,6 +1290,15 @@ impl WebRTCStream {
             return Ok(());
         }
         let candidate = serde_json::from_str::<RTCIceCandidateInit>(candidate_json)?;
+        if !Self::should_accept_remote_candidate(
+            &self.remote_ice_budget,
+            &candidate.candidate,
+            Self::max_remote_srflx_candidates(),
+            Self::max_remote_private_host_candidates(),
+        ) {
+            log::trace!("Pruned remote ICE candidate");
+            return Ok(());
+        }
         self.pc.add_ice_candidate(candidate).await?;
         Ok(())
     }
@@ -1801,6 +1917,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn test_webrtc_filters_tun_and_bounds_remote_candidates() {
+        assert!(!WebRTCStream::is_usable_ice_ip("198.18.0.1".parse().unwrap()));
+        assert!(!WebRTCStream::is_usable_ice_ip("198.19.255.1".parse().unwrap()));
+        assert!(!WebRTCStream::is_usable_ice_ip("169.254.1.2".parse().unwrap()));
+        assert!(!WebRTCStream::is_usable_ice_ip("fe80::1".parse().unwrap()));
+        assert!(WebRTCStream::is_usable_ice_ip("192.168.101.46".parse().unwrap()));
+        assert!(WebRTCStream::is_usable_ice_ip("10.0.1.189".parse().unwrap()));
+        assert!(WebRTCStream::is_usable_ice_ip("127.0.0.1".parse().unwrap()));
+
+        let budget = super::RemoteIceBudget::default();
+        // Fake-IP TUN candidates are dropped before consuming any budget slot.
+        let tun = "candidate:1 1 udp 2122260223 198.18.0.1 41286 typ host";
+        assert!(!WebRTCStream::should_accept_remote_candidate(&budget, tun, 2, 2));
+
+        // Private host candidates are bounded at max_private_host.
+        for port in [40001, 40002] {
+            let c = format!("candidate:2 1 udp 2122260223 10.0.1.189 {port} typ host");
+            assert!(WebRTCStream::should_accept_remote_candidate(&budget, &c, 2, 2));
+        }
+        let extra_host = "candidate:2 1 udp 2122260223 192.168.11.189 40003 typ host";
+        assert!(!WebRTCStream::should_accept_remote_candidate(&budget, extra_host, 2, 2));
+
+        // srflx candidates are bounded at max_srflx.
+        for port in [50001, 50002] {
+            let c = format!(
+                "candidate:3 1 udp 1686052607 125.70.163.244 {port} typ srflx raddr 0.0.0.0 rport 0"
+            );
+            assert!(WebRTCStream::should_accept_remote_candidate(&budget, &c, 2, 2));
+        }
+        let extra_srflx =
+            "candidate:3 1 udp 1686052607 125.70.163.244 50003 typ srflx raddr 0.0.0.0 rport 0";
+        assert!(!WebRTCStream::should_accept_remote_candidate(&budget, extra_srflx, 2, 2));
+
+        // TURN relay candidates are never dropped even after srflx and private host budgets are full.
+        let relay =
+            "candidate:4 1 udp 16777215 64.81.112.231 49165 typ relay raddr 0.0.0.0 rport 0";
+        assert!(WebRTCStream::should_accept_remote_candidate(&budget, relay, 2, 2));
     }
 
     #[test]
