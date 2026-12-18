@@ -115,6 +115,29 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
     Ok(socket)
 }
 
+pub(crate) async fn connect_direct(target: &str) -> io::Result<tokio::net::TcpStream> {
+    let Some(policy) = crate::socket_client::direct_policy() else {
+        return tokio::net::TcpStream::connect(target).await;
+    };
+    let mut error = Error::new(ErrorKind::InvalidInput, "no resolved addresses");
+    for addr in lookup_host(target).await? {
+        let result = async {
+            let socket = if addr.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            (policy.tcp)(&socket, addr);
+            socket.connect(addr).await
+        }.await;
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
 impl FramedStream {
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
@@ -130,6 +153,9 @@ impl FramedStream {
             };
             let result: ResultType<_> = async {
                 let socket = new_socket(local, true)?;
+                if let Some(policy) = crate::socket_client::direct_policy() {
+                    (policy.tcp)(&socket, remote_addr);
+                }
                 Ok(super::timeout(ms_timeout, socket.connect(remote_addr)).await??)
             }
             .await;

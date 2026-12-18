@@ -94,6 +94,6 @@ x11 = "2.21"
 # Only takes effect when this crate is built on its own (tests, examples); a consumer's own
 # [patch] governs its build. Keep the rev in lockstep with rustdesk's root Cargo.toml.
 [patch.crates-io]
-webrtc = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "f7e914854dd17687f42343a26c58c0bdac057d1f" }
-webrtc-util = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "f7e914854dd17687f42343a26c58c0bdac057d1f" }
-webrtc-sctp = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "f7e914854dd17687f42343a26c58c0bdac057d1f" }
+webrtc = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "7848d1d6b7bd27c3746420372ff852ec4c606060" }
+webrtc-util = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "7848d1d6b7bd27c3746420372ff852ec4c606060" }
+webrtc-sctp = { git = "ssh://git@github.com/huerli/rustdesk-client-migration.git", rev = "7848d1d6b7bd27c3746420372ff852ec4c606060" }

@@ -199,6 +199,22 @@ impl WsFramedStream {
             })
             .await??
             .map(Either::Right)
+        } else if crate::socket_client::direct_policy().is_some() {
+            let host = request.uri().host().ok_or_else(|| {
+                Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL: no host")
+            })?;
+            let port = request.uri().port_u16().unwrap_or(if url.starts_with("wss://") {
+                443
+            } else {
+                80
+            });
+            let target = format!("{host}:{port}");
+            timeout(Duration::from_millis(ms_timeout), async {
+                let stream = crate::tcp::connect_direct(&target).await?;
+                client_async_tls_with_config(request, stream, ws_config, connector).await
+            })
+            .await?
+            .map(|(stream, _)| Either::Left(stream))
         } else {
             let disable_nagle = false;
             timeout(

@@ -8,9 +8,45 @@ use crate::{
     ResultType, Stream,
 };
 use anyhow::Context;
-use std::{net::SocketAddr, sync::Arc};
-use tokio::net::{ToSocketAddrs, UdpSocket};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, OnceLock},
+};
+use tokio::net::{TcpSocket, ToSocketAddrs, UdpSocket};
 use tokio_socks::{IntoTargetAddr, TargetAddr};
+
+/// Installed by the desktop client only. Listeners and explicit proxies keep their own routing.
+pub struct DirectSocketPolicy {
+    pub active: fn() -> bool,
+    pub tcp: fn(&TcpSocket, SocketAddr),
+    pub udp: fn(&UdpSocket),
+    pub allow_ice_ip: fn(IpAddr) -> bool,
+}
+
+static DIRECT_POLICY: OnceLock<DirectSocketPolicy> = OnceLock::new();
+
+pub fn set_direct_socket_policy(policy: DirectSocketPolicy) {
+    if DIRECT_POLICY.set(policy).is_ok() {
+        #[cfg(feature = "webrtc")]
+        let _ = ::webrtc::util::vnet::net::UDP_SOCKET_HOOK.set(configure_udp);
+    }
+}
+
+pub(crate) fn direct_policy() -> Option<&'static DirectSocketPolicy> {
+    DIRECT_POLICY.get().filter(|p| (p.active)())
+}
+
+pub fn configure_udp(socket: &UdpSocket) {
+    if let Some(policy) = direct_policy() {
+        (policy.udp)(socket);
+    }
+}
+
+fn configure_registration(socket: &FramedSocket) {
+    if let FramedSocket::Direct(socket) = socket {
+        configure_udp(socket.get_ref());
+    }
+}
 
 #[inline]
 pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
@@ -217,7 +253,7 @@ async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
 /// one answers: an AAAA the server refuses is passed over for its A record, which the order alone
 /// would not do. For the rendezvous registration and the punch reply, which live on what it picks.
 async fn test_target(target: &str) -> ResultType<SocketAddr> {
-    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
+    if let Ok(Ok(s)) = super::timeout(1000, crate::tcp::connect_direct(target)).await {
         if let Ok(addr) = s.peer_addr() {
             return Ok(addr);
         }
@@ -230,6 +266,7 @@ pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, Soc
     let peer_addr = test_target(target).await?;
     let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
     let socket = UdpSocket::bind(local_addr).await?;
+    configure_udp(&socket);
     Ok((Arc::new(socket), peer_addr))
 }
 
@@ -243,6 +280,7 @@ pub async fn new_direct_udp_for_unverified(
     let peer_addr = super::timeout(1000, resolve_target(target)).await??;
     let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
     let socket = UdpSocket::bind(local_addr).await?;
+    configure_udp(&socket);
     Ok((Arc::new(socket), peer_addr))
 }
 
@@ -257,10 +295,9 @@ pub async fn new_udp_for(
     } else {
         (true, target.into_target_addr()?)
     };
-    Ok((
-        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
-        target.to_owned(),
-    ))
+    let socket = new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?;
+    configure_registration(&socket);
+    Ok((socket, target.to_owned()))
 }
 
 async fn new_udp<T: ToSocketAddrs>(local: T, ms_timeout: u64) -> ResultType<FramedSocket> {
@@ -288,10 +325,9 @@ pub async fn rebind_udp_for(
     }
     let addr = test_target(target).await?;
     let v4 = addr.is_ipv4();
-    Ok(Some((
-        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
-        addr.into_target_addr()?.to_owned(),
-    )))
+    let socket = FramedSocket::new(Config::get_any_listen_addr(v4)).await?;
+    configure_registration(&socket);
+    Ok(Some((socket, addr.into_target_addr()?.to_owned())))
 }
 
 #[cfg(test)]

@@ -788,7 +788,10 @@ impl WebRTCStream {
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
-        s.set_ip_filter(Box::new(Self::is_usable_ice_ip));
+        s.set_ip_filter(Box::new(|ip| {
+            Self::is_usable_ice_ip(ip)
+                && crate::socket_client::direct_policy().map_or(true, |p| (p.allow_ice_ip)(ip))
+        }));
 
         // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
         // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
