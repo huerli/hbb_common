@@ -120,7 +120,7 @@ pub(crate) async fn connect_direct(target: &str) -> io::Result<tokio::net::TcpSt
         return tokio::net::TcpStream::connect(target).await;
     };
     let mut error = Error::new(ErrorKind::InvalidInput, "no resolved addresses");
-    for addr in lookup_host(target).await? {
+    for addr in crate::socket_client::lookup_host_direct(target).await? {
         let result = async {
             let socket = if addr.is_ipv4() {
                 TcpSocket::new_v4()?
@@ -145,7 +145,12 @@ impl FramedStream {
         ms_timeout: u64,
     ) -> ResultType<Self> {
         let mut last_error = None;
-        for remote_addr in lookup_host(&remote_addr).await? {
+        let resolved: Vec<SocketAddr> = if crate::socket_client::direct_policy().is_some() {
+            crate::socket_client::lookup_host_direct(&remote_addr.to_string()).await?
+        } else {
+            lookup_host(&remote_addr).await?.collect()
+        };
+        for remote_addr in resolved {
             let local = if let Some(addr) = local_addr {
                 addr
             } else {

@@ -594,18 +594,100 @@ impl WebRTCStream {
     }
 
     fn is_usable_ice_ip(ip: IpAddr) -> bool {
+        if crate::socket_client::is_fake_proxy_ip(ip) {
+            return false;
+        }
         match ip {
             // fe80::/10 requires a scope id that `IpAddr` cannot carry.
             IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
             IpAddr::V4(v4) => {
                 let [a, b, _, _] = v4.octets();
-                // Drop 0.0.0.0/8 (unspecified), 169.254.0.0/16 (APIPA link-local), and
-                // 198.18.0.0/15 (RFC 2544 benchmarking, widely used by Fake-IP TUN proxies).
-                a != 0
-                    && !(a == 169 && b == 254)
-                    && !(a == 198 && (b & 0xfe) == 18)
+                a != 0 && !(a == 169 && b == 254)
             }
         }
+    }
+
+    async fn resolve_ice_servers_direct(mut servers: Vec<RTCIceServer>) -> Vec<RTCIceServer> {
+        let mut targets = Vec::new();
+        for server in &servers {
+            for url in &server.urls {
+                let Some((scheme, rest)) = url.split_once(':') else {
+                    continue;
+                };
+                if !matches!(scheme, "stun" | "turn") {
+                    continue;
+                }
+                let Some((host, port)) = Self::split_host_port(rest) else {
+                    continue;
+                };
+                if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+                    continue;
+                }
+                let hp = format!("{host}:{port}");
+                if !targets.contains(&hp) {
+                    targets.push(hp);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return servers;
+        }
+        let resolved: HashMap<String, Vec<SocketAddr>> = futures::future::join_all(
+            targets.into_iter().map(|hp| async move {
+                let addrs = crate::socket_client::lookup_host_direct(&hp)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| !crate::socket_client::is_fake_proxy_ip(a.ip()))
+                    .collect::<Vec<_>>();
+                (hp, addrs)
+            }),
+        )
+        .await
+        .into_iter()
+        .filter(|(_, addrs)| !addrs.is_empty())
+        .collect();
+        if resolved.is_empty() {
+            return servers;
+        }
+        for server in &mut servers {
+            let mut rewritten = Vec::with_capacity(server.urls.len());
+            for url in &server.urls {
+                let Some((scheme, rest)) = url.split_once(':') else {
+                    rewritten.push(url.clone());
+                    continue;
+                };
+                if !matches!(scheme, "stun" | "turn") {
+                    rewritten.push(url.clone());
+                    continue;
+                }
+                let suffix = rest.find(['?', '#']).map_or("", |idx| &rest[idx..]);
+                let Some((host, port)) = Self::split_host_port(rest) else {
+                    rewritten.push(url.clone());
+                    continue;
+                };
+                let hp = format!("{host}:{port}");
+                let Some(addrs) = resolved.get(&hp) else {
+                    rewritten.push(url.clone());
+                    continue;
+                };
+                if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()) {
+                    rewritten.push(format!("{scheme}:{v4}{suffix}"));
+                }
+                if scheme == "stun" {
+                    if let Some(v6) = addrs.iter().find(|a| a.is_ipv6()) {
+                        let v6_url = format!("{scheme}:{v6}{suffix}");
+                        if !rewritten.contains(&v6_url) {
+                            rewritten.push(v6_url);
+                        }
+                    }
+                }
+            }
+            if !rewritten.is_empty() {
+                server.urls = rewritten;
+            }
+        }
+        servers
     }
 
     fn is_private_or_ula_ip(ip: IpAddr) -> bool {
@@ -802,8 +884,13 @@ impl WebRTCStream {
         let api = APIBuilder::new().with_setting_engine(s).build();
 
         // Prepare the configuration, get ICE servers from config
+        let ice_servers = if crate::socket_client::direct_policy().is_some() {
+            Self::resolve_ice_servers_direct(Self::get_ice_servers()).await
+        } else {
+            Self::get_ice_servers()
+        };
         let config = RTCConfiguration {
-            ice_servers: Self::get_ice_servers(),
+            ice_servers,
             ice_transport_policy: if force_relay {
                 RTCIceTransportPolicy::Relay
             } else {
