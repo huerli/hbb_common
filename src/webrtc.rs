@@ -69,6 +69,7 @@ pub struct WebRTCStream {
     stream: Arc<Mutex<Arc<RTCDataChannel>>>,
     state_notify: watch::Receiver<WebRTCConnectionState>,
     local_ice_rx: Arc<StdMutex<Option<mpsc::UnboundedReceiver<String>>>>,
+    gathered: watch::Receiver<bool>,
     session_key: String,
     send_timeout: u64,
     // Built with Relay-only ICE policy (force_relay): every selected pair goes through TURN.
@@ -251,6 +252,7 @@ impl Clone for WebRTCStream {
             stream: self.stream.clone(),
             state_notify: self.state_notify.clone(),
             local_ice_rx: self.local_ice_rx.clone(),
+            gathered: self.gathered.clone(),
             session_key: self.session_key.clone(),
             send_timeout: self.send_timeout,
             relay_only: self.relay_only,
@@ -901,6 +903,7 @@ impl WebRTCStream {
 
         let (notify_tx, notify_rx) = watch::channel(WebRTCConnectionState::Pending);
         let (ice_tx, ice_rx) = mpsc::unbounded_channel::<String>();
+        let (gathered_tx, gathered) = watch::channel(false);
         // Create a new RTCPeerConnection
         let pc = Arc::new(api.new_peer_connection(config).await?);
         // `on_*` handlers are never cleared — not by `close()`, not by `SESSIONS` eviction — so
@@ -928,6 +931,7 @@ impl WebRTCStream {
                     local_relay_count_for_handler.load(Ordering::Relaxed),
                 );
                 local_ice_tx = None;
+                gathered_tx.send_replace(true);
                 return Box::pin(async {});
             };
             local_ice_count_for_handler.fetch_add(1, Ordering::Relaxed);
@@ -1155,6 +1159,7 @@ impl WebRTCStream {
             stream,
             state_notify: notify_rx,
             local_ice_rx: Arc::new(StdMutex::new(Some(ice_rx))),
+            gathered,
             session_key: key.clone(),
             send_timeout: ms_timeout,
             relay_only: force_relay,
@@ -1416,6 +1421,8 @@ impl WebRTCStream {
     /// callers that abandon a stream (e.g. an offerer that lost the transport race) must call it.
     #[inline]
     pub async fn close(&self) {
+        self.handoff.closing.store(true, Ordering::Release);
+        Self::finish_gathering(self.gathered.clone()).await;
         self.pc.close().await.ok();
     }
 
@@ -1454,7 +1461,10 @@ impl WebRTCStream {
             return;
         };
         let pc = self.pc.clone();
+        let gathered = self.gathered.clone();
+        self.handoff.closing.store(true, Ordering::Release);
         rt.spawn(async move {
+            Self::finish_gathering(gathered).await;
             if let Err(err) = pc.close().await {
                 log::debug!("WebRTC close failed: {}", err);
             }
@@ -1465,6 +1475,19 @@ impl WebRTCStream {
     #[inline]
     pub fn close_detached(&self) {
         self.close_detached_with(());
+    }
+
+    // Even an answered offer can lose the TCP race while STUN is in flight.
+    // webrtc-ice 0.13 can otherwise start late readers after socket cleanup.
+    // Reuse the last local-candidate event: gathering_complete_promise replaces
+    // the previous waiter, which would make concurrent closes wake too early.
+    async fn finish_gathering(mut gathered: watch::Receiver<bool>) {
+        if timeout(Duration::from_secs(8), gathered.wait_for(|done| *done))
+            .await
+            .is_err()
+        {
+            log::debug!("Timed out waiting for local ICE gathering before close");
+        }
     }
 
     /// Close a pc no caller ever took. Spawned on `WEBRTC_RT` like `close_detached`, but the
@@ -1487,6 +1510,7 @@ impl WebRTCStream {
                 stream.handoff.closing.store(true, Ordering::Release);
             }
             // Off-lock: `close()` fires the state handler inline and that handler locks SESSIONS.
+            Self::finish_gathering(stream.gathered.clone()).await;
             if let Err(err) = stream.pc.close().await {
                 log::debug!("WebRTC close of an abandoned peer failed: {}", err);
             }
